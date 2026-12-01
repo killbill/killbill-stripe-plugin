@@ -33,6 +33,7 @@ import java.util.stream.StreamSupport;
 import jakarta.annotation.Nullable;
 
 import org.joda.time.DateTime;
+import org.joda.time.Period;
 import org.killbill.billing.ObjectType;
 import org.killbill.billing.account.api.Account;
 import org.killbill.billing.catalog.api.Currency;
@@ -206,9 +207,16 @@ public class StripePaymentPluginApi extends PluginPaymentPluginApi<StripeRespons
                             final PaymentIntent intent = PaymentIntent.retrieve(charge.getPaymentIntent(), requestOptions);
                             logger.info("Fixing Stripe transaction {}", intent.getId());
                             final Charge lastCharge = getLastCharge(intent, Collections.emptyMap(), requestOptions);
-                            dao.updateResponse(transaction.getKbTransactionPaymentId(), intent, lastCharge, context.getTenantId());
+                            final Map<String, Object> additionalData = StripePluginProperties.toAdditionalDataMap(intent, lastCharge);
+                            // The UNKNOWN status and error came from the lost response, not from the charge Stripe made
+                            additionalData.put(PROPERTY_OVERRIDDEN_TRANSACTION_STATUS, null);
+                            additionalData.put("stripe_error_message", null);
+                            additionalData.put("stripe_error_code", null);
+                            dao.updateResponse(transaction.getKbTransactionPaymentId(), additionalData, context.getTenantId());
                             wasRefreshed = true;
                         }
+                    } else if (result.getData().isEmpty() && isChargeSearchStillPropagating(transaction, context)) {
+                        logger.info("No Stripe charge found yet for UNKNOWN kbTransactionId={}, will check again later", transaction.getKbTransactionPaymentId());
                     } else if (result.getData().isEmpty()) {
                         logger.info("Canceling UNKNOWN Stripe transaction for kbTransactionId={}", transaction.getKbTransactionPaymentId());
                         final Map<String, Object> additionalMetadata = ImmutableMap.<String, Object>builder()
@@ -233,6 +241,16 @@ public class StripePaymentPluginApi extends PluginPaymentPluginApi<StripeRespons
         }
 
         return wasRefreshed ? super.getPaymentInfo(kbAccountId, kbPaymentId, properties, context) : transactions;
+    }
+
+    // Stripe's search index lags behind writes (https://docs.stripe.com/search#data-freshness): an empty result
+    // right after a lost response doesn't mean the charge didn't happen, and canceling lets Kill Bill charge again.
+    private boolean isChargeSearchStillPropagating(final PaymentTransactionInfoPlugin transaction, final TenantContext context) {
+        if (transaction.getCreatedDate() == null) {
+            return false;
+        }
+        final Period expirationPeriod = stripeConfigPropertiesConfigurationHandler.getConfigurable(context.getTenantId()).getUnknownPaymentExpirationPeriod();
+        return clock.getUTCNow().isBefore(transaction.getCreatedDate().plus(expirationPeriod));
     }
 
     @Override
