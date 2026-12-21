@@ -16,13 +16,14 @@ jobs:
       extra-env: '{ "STRIPE_API_KEY": "${{ secrets.STRIPE_API_KEY }}", "STRIPE_PUBLIC_KEY": "${{ secrets.STRIPE_PUBLIC_KEY }}" }'
 
   integration_test:
-    uses: killbill/gh-actions-shared/.github/workflows/integration_test.yml@fix-integration-tests
+    uses: killbill/gh-actions-shared/.github/workflows/integration_test.yml@main
     with:
+      docker_login: 'true'
       plugin_name: 'stripe'
       integration_tests_goal: 'test:plugins:stripe'
       integration_tests_ref: 'refs/heads/java2x'
+      maven_args: '-ntp -Dcloudsmith.token=$CLOUDSMITH_AVIATE_TOKEN -Dmaven.test.redirectTestOutputToFile=true -Dcheck.skip-rat=true'
     secrets:
       CLOUDSMITH_CENTRAL_PASSWORD: ${{ secrets.CLOUDSMITH_CENTRAL_PASSWORD }}
       CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD: ${{ secrets.CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD }}
-      CLOUDSMITH_KILLBILL_DOCKER_PASSWORD: ${{ secrets.CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD }}
-      extra-env: '{ "STRIPE_API_KEY": "${{ secrets.STRIPE_API_KEY }}", "STRIPE_PUBLIC_KEY": "${{ secrets.STRIPE_PUBLIC_KEY }}" }'
+      extra-env: '{ "CLOUDSMITH_AVIATE_TOKEN": "${{ secrets.CLOUDSMITH_AVIATE_TOKEN }}", "STRIPE_API_KEY": "${{ secrets.STRIPE_API_KEY }}", "STRIPE_PUBLIC_KEY": "${{ secrets.STRIPE_PUBLIC_KEY }}" }'
