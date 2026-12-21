@@ -39,13 +39,21 @@ import org.testng.annotations.Test;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.client.WireMock;
+import com.github.tomakehurst.wiremock.matching.UrlPathPattern;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.google.common.collect.ImmutableList;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.any;
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
+import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
+import static com.github.tomakehurst.wiremock.client.WireMock.post;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlPathMatching;
 import static com.github.tomakehurst.wiremock.client.WireMock.serverError;
 import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -137,6 +145,154 @@ public class TestStripePaymentPluginApiWithErrors extends TestBase {
         assertEquals(results.get(0).getStatus(), PaymentPluginStatus.UNDEFINED);
         assertEquals(results.get(0).getGatewayError(), "Received unknown parameter: foo");
         assertEquals(results.get(0).getGatewayErrorCode(), "parameter_unknown");
+    }
+
+    @Test(groups = "slow")
+    public void testUnknownPurchaseNotCanceledWhileChargeSearchMayBeStale() throws Exception {
+        final UUID kbPaymentMethodId = UUID.randomUUID();
+        dao.addPaymentMethod(account.getId(), kbPaymentMethodId, Collections.emptyMap(), "token", clock.getUTCNow(), context.getTenantId());
+
+        final Payment payment = TestUtils.buildPayment(account.getId(), kbPaymentMethodId, Currency.EUR, killbillApi);
+        final PaymentTransaction purchaseTransaction = TestUtils.buildPaymentTransaction(payment, TransactionType.PURCHASE, BigDecimal.TEN, payment.getCurrency());
+
+        final List<PaymentTransactionInfoPlugin> results = WireMockHelper.doWithWireMock(new WithWireMock<>() {
+            @Override
+            public List<PaymentTransactionInfoPlugin> execute(final WireMockServer server) throws PaymentPluginApiException {
+                stubIdempotencyKeyInUseAndEmptyChargeSearch();
+
+                final PaymentTransactionInfoPlugin result = purchase(payment, purchaseTransaction, kbPaymentMethodId);
+                assertEquals(result.getStatus(), PaymentPluginStatus.UNDEFINED);
+                assertEquals(result.getGatewayErrorCode(), "idempotency_key_in_use");
+
+                // Same call as Kill Bill makes right after an UNKNOWN result: the charge isn't searchable yet
+                clock.addDeltaFromReality(5 * 60 * 1000);
+                final List<PaymentTransactionInfoPlugin> paymentInfo = stripePaymentPluginApi.getPaymentInfo(account.getId(), payment.getId(), ImmutableList.<PluginProperty>of(), context);
+                verify(getRequestedFor(stripePath("charges/search")));
+                return paymentInfo;
+            }
+        });
+
+        // Canceling here would let Kill Bill retry the payment and charge the customer twice
+        assertEquals(results.size(), 1);
+        assertEquals(results.get(0).getStatus(), PaymentPluginStatus.UNDEFINED);
+        assertEquals(results.get(0).getGatewayErrorCode(), "idempotency_key_in_use");
+    }
+
+    @Test(groups = "slow")
+    public void testUnknownPurchaseCanceledOnceChargeSearchIsReliable() throws Exception {
+        final UUID kbPaymentMethodId = UUID.randomUUID();
+        dao.addPaymentMethod(account.getId(), kbPaymentMethodId, Collections.emptyMap(), "token", clock.getUTCNow(), context.getTenantId());
+
+        final Payment payment = TestUtils.buildPayment(account.getId(), kbPaymentMethodId, Currency.EUR, killbillApi);
+        final PaymentTransaction purchaseTransaction = TestUtils.buildPaymentTransaction(payment, TransactionType.PURCHASE, BigDecimal.TEN, payment.getCurrency());
+
+        final List<PaymentTransactionInfoPlugin> results = WireMockHelper.doWithWireMock(new WithWireMock<>() {
+            @Override
+            public List<PaymentTransactionInfoPlugin> execute(final WireMockServer server) throws PaymentPluginApiException {
+                stubIdempotencyKeyInUseAndEmptyChargeSearch();
+
+                final PaymentTransactionInfoPlugin result = purchase(payment, purchaseTransaction, kbPaymentMethodId);
+                assertEquals(result.getStatus(), PaymentPluginStatus.UNDEFINED);
+
+                clock.addDeltaFromReality(61 * 60 * 1000);
+                return stripePaymentPluginApi.getPaymentInfo(account.getId(), payment.getId(), ImmutableList.<PluginProperty>of(), context);
+            }
+        });
+
+        assertEquals(results.size(), 1);
+        assertEquals(results.get(0).getStatus(), PaymentPluginStatus.CANCELED);
+    }
+
+    @Test(groups = "slow")
+    public void testUnknownPurchaseCancellationDelayIsConfigurable() throws Exception {
+        final Properties properties = new Properties();
+        properties.put("org.killbill.billing.plugin.stripe.apiKey", "unused");
+        properties.put("org.killbill.billing.plugin.stripe.apiBase", WireMockHelper.wireMockUri("/"));
+        properties.put("org.killbill.billing.plugin.stripe.unknownPaymentExpirationPeriod", "PT10m");
+        stripeConfigPropertiesConfigurationHandler.setDefaultConfigurable(new StripeConfigProperties(properties, ""));
+
+        final UUID kbPaymentMethodId = UUID.randomUUID();
+        dao.addPaymentMethod(account.getId(), kbPaymentMethodId, Collections.emptyMap(), "token", clock.getUTCNow(), context.getTenantId());
+
+        final Payment payment = TestUtils.buildPayment(account.getId(), kbPaymentMethodId, Currency.EUR, killbillApi);
+        final PaymentTransaction purchaseTransaction = TestUtils.buildPaymentTransaction(payment, TransactionType.PURCHASE, BigDecimal.TEN, payment.getCurrency());
+
+        WireMockHelper.doWithWireMock(new WithWireMock<>() {
+            @Override
+            public Void execute(final WireMockServer server) throws PaymentPluginApiException {
+                stubIdempotencyKeyInUseAndEmptyChargeSearch();
+                purchase(payment, purchaseTransaction, kbPaymentMethodId);
+
+                clock.addDeltaFromReality(5 * 60 * 1000);
+                assertEquals(stripePaymentPluginApi.getPaymentInfo(account.getId(), payment.getId(), ImmutableList.<PluginProperty>of(), context).get(0).getStatus(), PaymentPluginStatus.UNDEFINED);
+
+                clock.addDeltaFromReality(6 * 60 * 1000);
+                assertEquals(stripePaymentPluginApi.getPaymentInfo(account.getId(), payment.getId(), ImmutableList.<PluginProperty>of(), context).get(0).getStatus(), PaymentPluginStatus.CANCELED);
+                return null;
+            }
+        });
+    }
+
+    @Test(groups = "slow")
+    public void testUnknownPurchaseFixedOnceChargeIsSearchable() throws Exception {
+        final UUID kbPaymentMethodId = UUID.randomUUID();
+        dao.addPaymentMethod(account.getId(), kbPaymentMethodId, Collections.emptyMap(), "token", clock.getUTCNow(), context.getTenantId());
+
+        final Payment payment = TestUtils.buildPayment(account.getId(), kbPaymentMethodId, Currency.EUR, killbillApi);
+        final PaymentTransaction purchaseTransaction = TestUtils.buildPaymentTransaction(payment, TransactionType.PURCHASE, BigDecimal.TEN, payment.getCurrency());
+
+        final List<PaymentTransactionInfoPlugin> results = WireMockHelper.doWithWireMock(new WithWireMock<>() {
+            @Override
+            public List<PaymentTransactionInfoPlugin> execute(final WireMockServer server) throws PaymentPluginApiException {
+                stubIdempotencyKeyInUseAndEmptyChargeSearch();
+                purchase(payment, purchaseTransaction, kbPaymentMethodId);
+
+                clock.addDeltaFromReality(5 * 60 * 1000);
+                assertEquals(stripePaymentPluginApi.getPaymentInfo(account.getId(), payment.getId(), ImmutableList.<PluginProperty>of(), context).get(0).getStatus(), PaymentPluginStatus.UNDEFINED);
+
+                // The charge Stripe made during the lost request has become searchable
+                final String charge = "{\"id\": \"ch_lost\", \"object\": \"charge\", \"amount\": 1000, \"currency\": \"eur\", \"created\": 1764590000, " +
+                                      "\"paid\": true, \"status\": \"succeeded\", \"payment_intent\": \"pi_lost\", " +
+                                      "\"metadata\": {\"kbTransactionId\": \"" + purchaseTransaction.getId() + "\"}}";
+                stubFor(get(stripePath("charges/search")).willReturn(okJson("{\"object\": \"search_result\", \"data\": [" + charge + "], \"has_more\": false, \"url\": \"/v1/charges/search\"}")));
+                stubFor(get(stripePath("payment_intents/pi_lost")).willReturn(okJson("{\"id\": \"pi_lost\", \"object\": \"payment_intent\", \"amount\": 1000, \"currency\": \"eur\", \"status\": \"succeeded\", " +
+                                                                                             "\"charges\": {\"object\": \"list\", \"data\": [" + charge + "], \"has_more\": false, \"url\": \"/v1/charges?payment_intent=pi_lost\"}}")));
+
+                clock.addDeltaFromReality(60 * 60 * 1000);
+                return stripePaymentPluginApi.getPaymentInfo(account.getId(), payment.getId(), ImmutableList.<PluginProperty>of(), context);
+            }
+        });
+
+        assertEquals(results.size(), 1);
+        assertEquals(results.get(0).getStatus(), PaymentPluginStatus.PROCESSED);
+        assertNull(results.get(0).getGatewayErrorCode());
+    }
+
+    private void stubIdempotencyKeyInUseAndEmptyChargeSearch() {
+        stubFor(post(stripePath("payment_intents")).willReturn(aResponse().withStatus(409).withBody("{\n" +
+                                                                                                            "  \"error\": {\n" +
+                                                                                                            "    \"code\": \"idempotency_key_in_use\",\n" +
+                                                                                                            "    \"message\": \"There is currently another in-progress request using this Idempotent Key (that probably means you submitted twice, and the other request is still going through).\",\n" +
+                                                                                                            "    \"type\": \"invalid_request_error\"\n" +
+                                                                                                            "  }\n" +
+                                                                                                            "}")));
+        stubFor(get(stripePath("charges/search")).willReturn(okJson("{\"object\": \"search_result\", \"data\": [], \"has_more\": false, \"url\": \"/v1/charges/search\"}")));
+    }
+
+    // apiBase ends with a slash, so Stripe requests arrive as //v1/...
+    private static UrlPathPattern stripePath(final String path) {
+        return urlPathMatching("/+v1/" + path);
+    }
+
+    private PaymentTransactionInfoPlugin purchase(final Payment payment, final PaymentTransaction purchaseTransaction, final UUID kbPaymentMethodId) throws PaymentPluginApiException {
+        return stripePaymentPluginApi.purchasePayment(account.getId(),
+                                                      payment.getId(),
+                                                      purchaseTransaction.getId(),
+                                                      kbPaymentMethodId,
+                                                      purchaseTransaction.getAmount(),
+                                                      purchaseTransaction.getCurrency(),
+                                                      ImmutableList.of(),
+                                                      context);
     }
 
     private interface WithWireMock<T> {

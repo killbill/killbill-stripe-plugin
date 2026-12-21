@@ -53,6 +53,7 @@ public class StripeConfigProperties {
     public static final String DEFAULT_PENDING_PAYMENT_EXPIRATION_PERIOD = "P3d";
     public static final String DEFAULT_PENDING_3DS_PAYMENT_EXPIRATION_PERIOD = "PT3h";
     public static final String DEFAULT_PENDING_HPP_PAYMENT_WITHOUT_COMPLETION_EXPIRATION_PERIOD = "PT1h";
+    public static final String DEFAULT_UNKNOWN_PAYMENT_EXPIRATION_PERIOD = "PT1h";
 
     private static final String ENTRY_DELIMITER = "|";
     private static final String KEY_VALUE_DELIMITER = "#";
@@ -70,6 +71,7 @@ public class StripeConfigProperties {
     private final Period pendingPaymentExpirationPeriod;
     private final Period pendingHppPaymentWithoutCompletionExpirationPeriod;
     private final Period pending3DsPaymentExpirationPeriod;
+    private final Period unknownPaymentExpirationPeriod;
     private final Map<String, Period> paymentMethodToExpirationPeriod = new LinkedHashMap<String, Period>();
     private final String chargeDescription;
     private final String chargeStatementDescriptor;
@@ -87,6 +89,7 @@ public class StripeConfigProperties {
         this.pendingPaymentExpirationPeriod = readPendingExpirationProperty(properties);
         this.pending3DsPaymentExpirationPeriod = read3DsPendingExpirationProperty(properties);
         this.pendingHppPaymentWithoutCompletionExpirationPeriod = readPendingHppPaymentWithoutCompletionExpirationPeriod(properties);
+        this.unknownPaymentExpirationPeriod = readUnknownPaymentExpirationPeriod(properties);
         this.chargeDescription = Ascii.truncate(MoreObjects.firstNonNull(properties.getProperty(PROPERTY_PREFIX + "chargeDescription"), "Kill Bill charge"), 22, "...");
         this.chargeStatementDescriptor = Ascii.truncate(MoreObjects.firstNonNull(properties.getProperty(PROPERTY_PREFIX + "chargeStatementDescriptor"), "Kill Bill charge"), 22, "...");
         this.cancelOn3DSAuthorizationFailure = readCancelOn3DSAuthorizationFailure(properties);
@@ -146,6 +149,10 @@ public class StripeConfigProperties {
 
     public Period getPendingHppPaymentWithoutCompletionExpirationPeriod() {
         return pendingHppPaymentWithoutCompletionExpirationPeriod;
+    }
+
+    public Period getUnknownPaymentExpirationPeriod() {
+        return unknownPaymentExpirationPeriod;
     }
 
     public RequestOptions toRequestOptions() {
@@ -218,6 +225,17 @@ public class StripeConfigProperties {
         }
 
         return Period.parse(DEFAULT_PENDING_HPP_PAYMENT_WITHOUT_COMPLETION_EXPIRATION_PERIOD);
+    }
+
+    private Period readUnknownPaymentExpirationPeriod(final Properties properties) {
+        final String value = properties.getProperty(PROPERTY_PREFIX + "unknownPaymentExpirationPeriod");
+        if (value != null) {
+            try {
+                return Period.parse(value);
+            } catch (final IllegalArgumentException e) { /* Ignore */ }
+        }
+
+        return Period.parse(DEFAULT_UNKNOWN_PAYMENT_EXPIRATION_PERIOD);
     }
 
     private boolean readCancelOn3DSAuthorizationFailure(Properties properties) {
